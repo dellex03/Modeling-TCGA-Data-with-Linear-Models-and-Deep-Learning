@@ -1,0 +1,311 @@
+---
+title: "STT420_FinalProject"
+output:
+  html_document: default
+  pdf_document: default
+date: "2025-12-06"
+---
+
+# Final Project: Modeling TCGA Data with Linear Models and Deep Learning
+
+#### Overall Survival Prediction and PAM50 Subtype Classification
+#### Hugo Deleon, Kellen Cutsforth, Owen Jones
+
+
+#### Load in required packages
+```{r}
+install.packages("BiocManager")
+BiocManager::install("TCGAbiolinks")
+BiocManager::install("SummarizedExperiment")
+install.packages("tidyverse")
+install.packages("keras3")
+```
+
+
+#### Download RNA-seq STAR-counts
+```{r}
+library(TCGAbiolinks);
+library(SummarizedExperiment);
+query.exp <- GDCquery(
+project = "TCGA-BRCA",
+data.category = "Transcriptome Profiling",
+data.type = "Gene Expression Quantification",
+workflow.type = "STAR - Counts");
+
+GDCdownload(query.exp);
+se <- GDCprepare(query.exp);
+expr <- assay(se);
+clinical <- colData(se);
+```
+
+#### Gene Filtering
+```{r}
+keep <- rowSums(expr > 1) >= 20
+expr_filt <- expr[keep, ]
+vars <- apply(expr_filt, 1, var)
+top1000 <- names(sort(vars, decreasing = TRUE))[1:1000]
+expr_top <- expr_filt[top1000, ]
+```
+
+#### PAM50 Lables and Gene List
+```{r}
+pam50_labels <- clinical$paper_BRCA_Subtype_PAM50 # adjust if needed
+table(pam50_labels)
+pam50_genes <- c(
+"ACTR3B","ANLN","BAG1","BCL2","BIRC5","BLVRA","CCNB1","CDC20","CDC6","CDH3",
+"CEP55","CXXC5","EGFR","ERBB2","ESR1","EXO1","FGFR4","FOXA1","FOXC1",
+"GPR160","GRB7","KRT14","KRT17","KRT5","KRT8","KRT18","KRT19",
+"LAPTM4B","MELK","MIA","MKI67","MLPH","MYBL2","MYC","ORC6","PGR",
+"PHGDH","PTTG1","RRM2","SFRP1","SLC39A6","TMEM45B","TYMS",
+"UBE2C","UBE2T","WNT10B","KIF2C","CENPF","NAT1","RAB11FIP1"
+)
+```
+
+### Problem 1: Predicting Overall Survival
+
+#### EDA
+```{r}
+# Data for EDA
+df <- as.data.frame(clinical) %>%
+  mutate(
+    time = ifelse(!is.na(days_to_death), days_to_death, days_to_last_follow_up) / 365.25,
+    status = ifelse(vital_status == "Dead", 1, 0),
+    age = age_at_diagnosis / 365.25,
+    stage = case_when(
+      grepl("Stage I[^IV]", ajcc_pathologic_stage, ignore.case = TRUE) ~ "Stage I",
+      grepl("Stage II", ajcc_pathologic_stage, ignore.case = TRUE) ~ "Stage II",
+      grepl("Stage III", ajcc_pathologic_stage, ignore.case = TRUE) ~ "Stage III",
+      grepl("Stage IV", ajcc_pathologic_stage, ignore.case = TRUE) ~ "Stage IV",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(time), time > 0)
+```
+
+
+```{r}
+# Histogram of Survival Time
+ggplot(df, aes(x = time)) +
+  geom_histogram(bins = 30, fill = "steelblue") +
+  labs(title = "Survival Time", x = "Years", y = "Count")
+```
+
+We can see this data is heavily right skewed, with the majority of deaths occurring ar around the 1000 day mark. We can also see a gap between around day 4500 and day 6000. Censoring is the result of a patient dropping out of the study or a death. 
+
+```{r}
+# Kaplan-Meier Curves for key clinical variables (gender, race, stage)
+ggsurvplot(
+  survfit(Surv(time, status) ~ gender, data = df),
+  pval = TRUE,
+  conf.int = TRUE,
+  title = "Survival by Gender",
+  ggtheme = theme_minimal(),
+  legend = "right"
+)
+```
+
+```{r}
+ggsurvplot(
+  survfit(Surv(time, status) ~ prior_malignancy, data = df),
+  pval = TRUE,
+  conf.int = TRUE,
+  title = "Survival by Prior Maligancy",
+  ggtheme = theme_minimal(),
+  legend = "right"
+)
+```
+```{r}
+# By Stage
+df_stage <- df %>% filter(!is.na(stage))
+ggsurvplot(
+  survfit(Surv(time, status) ~ stage, data = df_stage),
+  pval = TRUE,
+  conf.int = TRUE,
+  title = "Survival by Stage",
+  ggtheme = theme_minimal(),
+  legend = "right"
+)
+```
+
+
+```{r}
+#PCA plot on top 1000 variable genes
+common <- intersect(colnames(expr_top), df$barcode)
+expr_norm <- t(scale(t(log2(expr_top[, common] + 1))))
+pca <- prcomp(t(expr_norm))
+
+data.frame(PC1 = pca$x[,1], PC2 = pca$x[,2],
+           Status = df$status[match(common, df$barcode)]) %>%
+  ggplot(aes(PC1, PC2, color = factor(Status))) +
+  geom_point() +
+  labs(title = "PCA: Gene Expression", color = "Status")
+```
+
+```{r}
+# Heatmap of the top variable genes (50-100 most variable genes)
+library(pheatmap)
+top50 <- names(sort(apply(expr_norm, 1, var), decreasing = TRUE)[1:50])
+pheatmap(expr_norm[top50,], scale = "row", show_colnames = FALSE, 
+         main = "Top 50 Variable Genes")
+```
+
+```{r}
+# Correlation heatmap of clinical variables (age, stage, tumor size)
+cor_data <- df %>%
+  mutate(Age = age, 
+         Stage = as.numeric(factor(stage, levels = paste("Stage", c("I","II","III","IV")))),
+         Status = status) %>%
+  select(Age, Stage, Status) %>%
+  filter(complete.cases(.))
+
+pheatmap(cor(cor_data), display_numbers = TRUE, 
+         cluster_rows = FALSE, cluster_cols = FALSE,
+         main = "Clinical Correlations")
+```
+
+
+#### Preprocessing for all Models
+```{r}
+# Extract survival info
+survival_data <- as.data.frame(clinical) %>%
+  mutate(
+    time = ifelse(!is.na(days_to_death), days_to_death, days_to_last_follow_up),
+    event = ifelse(vital_status == "Dead", 1, 0),
+    time_years = time / 365.25,
+    age = age_at_diagnosis / 365.25,
+    gender = as.numeric(factor(gender)) - 1
+  ) %>%
+  filter(!is.na(time), time > 0, !is.na(age)) %>%
+  select(barcode, time_years, event, age, gender)
+
+# Match and normalize genes
+common <- intersect(colnames(expr_top), survival_data$barcode)
+X_genes <- t(scale(t(log2(expr_top[, common] + 1))))
+X_clinical <- survival_data[match(common, survival_data$barcode), c("age", "gender")] %>% as.matrix()
+X_all <- cbind(X_clinical, t(X_genes))
+
+y_time <- survival_data$time_years[match(common, survival_data$barcode)]
+y_event <- survival_data$event[match(common, survival_data$barcode)]
+
+# Train/test split
+set.seed(42)
+train <- createDataPartition(y_event, p = 0.75, list = FALSE)[,1]
+test <- -train
+
+cat(sprintf("Data ready: %d samples, %d train, %d test\n\n", 
+            length(y_time), length(train), length(test)))
+
+```
+
+#### Functions for model creation
+```{r}
+cindex <- function(time, event, pred) {
+  concordance(Surv(time, event) ~ pred)$concordance
+}
+
+train_dl <- function(X_tr, y_tr, X_te, model_fn, reshape = NULL) {
+  if (!is.null(reshape)) {
+    X_tr <- array(X_tr, dim = c(nrow(X_tr), ncol(X_tr), 1))
+    X_te <- array(X_te, dim = c(nrow(X_te), ncol(X_te), 1))
+  }
+  
+  y_log <- log(y_tr + 0.1)
+  
+  model <- model_fn(if(is.null(reshape)) ncol(X_tr) else c(ncol(X_tr), 1))
+  model %>% compile(optimizer = optimizer_adam(0.001), loss = "mse")
+  model %>% fit(X_tr, y_log, epochs = 100, batch_size = 32, verbose = 0,
+                callbacks = list(callback_early_stopping(patience = 15, restore_best_weights = TRUE)))
+  
+  -predict(model, X_te, verbose = 0)[,1]
+}
+
+```
+
+#### Cox Models
+```{r}
+# Cox Clinical
+cox_clin <- coxph(Surv(y_time[train], y_event[train]) ~ ., 
+                  data = as.data.frame(X_clinical[train,]))
+pred_cox_clin <- predict(cox_clin, newdata = as.data.frame(X_clinical[test,]), type = "risk")
+
+# Cox Genes  
+cv_gene <- cv.glmnet(t(X_genes)[train,], Surv(y_time[train], y_event[train]), 
+                     family = "cox", alpha = 0.5, nfolds = 5)
+pred_cox_gene <- predict(cv_gene, newx = t(X_genes)[test,], s = "lambda.min", type = "response")[,1]
+
+# Cox Combined
+cv_comb <- cv.glmnet(X_all[train,], Surv(y_time[train], y_event[train]), 
+                     family = "cox", alpha = 0.5, nfolds = 5)
+pred_cox_comb <- predict(cv_comb, newx = X_all[test,], s = "lambda.min", type = "response")[,1]
+
+
+```
+
+
+#### Deep Learning Models
+```{r}
+# Single-layer MLP
+pred_single <- train_dl(X_all[train,], y_time[train], X_all[test,], 
+                        function(input_dim) {
+                          keras_model_sequential(input_shape = input_dim) %>%
+                            layer_dense(1, activation = "linear")
+                        })
+
+# Deep MLP
+pred_deep <- train_dl(X_all[train,], y_time[train], X_all[test,],
+                      function(input_dim) {
+                        keras_model_sequential(input_shape = input_dim) %>%
+                          layer_dense(256, activation = "relu") %>%
+                          layer_dropout(0.5) %>%
+                          layer_dense(128, activation = "relu") %>%
+                          layer_dropout(0.4) %>%
+                          layer_dense(64, activation = "relu") %>%
+                          layer_dropout(0.3) %>%
+                          layer_dense(1, activation = "linear")
+                      })
+
+# CNN
+pred_cnn <- train_dl(X_all[train,], y_time[train], X_all[test,],
+                     function(input_shape) {
+                       keras_model_sequential(input_shape = input_shape) %>%
+                         layer_conv_1d(64, 5, activation = "relu", padding = "same") %>%
+                         layer_max_pooling_1d(2) %>%
+                         layer_dropout(0.3) %>%
+                         layer_conv_1d(128, 5, activation = "relu", padding = "same") %>%
+                         layer_global_max_pooling_1d() %>%
+                         layer_dense(64, activation = "relu") %>%
+                         layer_dropout(0.3) %>%
+                         layer_dense(1, activation = "linear")
+                     }, reshape = TRUE)
+
+# LSTM
+#pred_lstm <- train_dl(X_all[train,], y_time[train], X_all[test,],
+#                      function(input_shape) {
+#                        keras_model_sequential(input_shape = #input_shape) %>%
+#                          layer_lstm(128, return_sequences = TRUE, #dropout = 0.3) %>%
+#                          layer_lstm(64, dropout = 0.3) %>%
+#                          layer_dense(32, activation = "relu") %>%
+#                          layer_dense(1, activation = "linear")
+#                      }, reshape = TRUE)
+
+```
+
+```{r}
+results <- data.frame(
+  Model = c("Cox Clinical", "Cox Genes", "Cox Combined",
+            "Single MLP", "Deep MLP", "CNN"),
+  Test_C_Index = c(
+    cindex(y_time[test], y_event[test], pred_cox_clin),
+    cindex(y_time[test], y_event[test], pred_cox_gene),
+    cindex(y_time[test], y_event[test], pred_cox_comb),
+    cindex(y_time[test], y_event[test], pred_single),
+    cindex(y_time[test], y_event[test], pred_deep),
+    cindex(y_time[test], y_event[test], pred_cnn)
+  )
+) %>% arrange(desc(Test_C_Index))
+results
+```
+
+
+
+
